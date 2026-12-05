@@ -25,6 +25,7 @@ type Engine struct {
 	logger logging.Store
 
 	mu           sync.RWMutex
+	holders      map[*luaVM]*holder            // running instances that hold targets (hold.go)
 	definitions  map[string]string             // name -> lua source
 	defTypes     map[string]string             // name -> definition type
 	instances    map[string]*persistedInstance // hash(name+query) -> active automation VM
@@ -204,6 +205,7 @@ func (e *Engine) StopScriptWithTrace(name, queryRef, traceID string) error {
 	e.mu.Unlock()
 	if vm != nil {
 		e.store.Delete(scriptstore.InstanceKey{Hash: hash})
+		e.releaseHold(vm)
 		go vm.close()
 		e.instanceStopped(name, queryRef)
 	}
@@ -290,6 +292,7 @@ func (e *Engine) Shutdown() {
 	e.instances = make(map[string]*persistedInstance)
 	e.mu.Unlock()
 	for _, vm := range toClose {
+		e.releaseHold(vm)
 		vm.close()
 	}
 }
@@ -391,6 +394,7 @@ func (e *Engine) startInstance(name, queryRef string) error {
 		queryRef:      queryRef,
 		queryOverride: queryOverride,
 		random:        rand.New(rand.NewSource(e.clock.Now().UnixNano())),
+		holdOwner:     newHoldOwner(name, queryRef, e.clock.Now()),
 	}
 	rt.injectAutomationAPI()
 
@@ -467,6 +471,7 @@ func (e *Engine) startInstance(name, queryRef string) error {
 	// Initial triggers run outside the VM goroutine because they enqueue their
 	// callback onto that same VM. Running them from inside the VM can deadlock
 	// once a query matches more entries than the queue can hold.
+	e.startHold(rt, vm)
 	for _, trigger := range rt.initialTriggers {
 		trigger()
 	}
@@ -595,6 +600,7 @@ func (e *Engine) stopInstancesForDefinition(name string) []string {
 
 	for _, stop := range stops {
 		e.store.Delete(scriptstore.InstanceKey{Hash: stop.hash})
+		e.releaseHold(stop.vm)
 		stop.vm.close()
 	}
 	return queryRefs
@@ -761,6 +767,8 @@ type activationRuntime struct {
 	spec               automationSpec
 	scriptFn           *lua.LFunction
 	stopFn             *lua.LFunction // Script option: runs on a graceful stop
+	holdAspects        []string       // Script option: aspects held while running (hold.go)
+	holdOwner          string         // identifies this instance; sent on every ctx.send
 	nextFireAt         *time.Time
 	initialInvocations []func() // enqueued after instance registration
 	initialTriggers    []func() // run after registration; each enqueues its callback
@@ -861,7 +869,7 @@ func (rt *activationRuntime) injectAutomationAPI() {
 	// Automation, Script has no trigger and is only started explicitly (its
 	// switch entity, ctx.scripts:start, or the API). An optional options table
 	// may come before the function:
-	//   Script(name, { scopes = {...}, stop = function(ctx) end }, fn)
+	//   Script(name, { scopes = {...}, stop = function(ctx) end, hold = {"color"} }, fn)
 	// scopes names the saved queries offered as switches (read by the describe
 	// pass, see entities.go); stop runs when the switch is turned off.
 	L.SetGlobal("Script", L.NewFunction(func(L *lua.LState) int {
@@ -885,6 +893,7 @@ func (rt *activationRuntime) injectAutomationAPI() {
 			if stop, ok := L.GetField(opts, "stop").(*lua.LFunction); ok {
 				rt.stopFn = stop
 			}
+			rt.holdAspects = parseHoldOption(L.GetField(opts, "hold"))
 		}
 		rt.spec = spec
 		rt.scriptFn = fn
@@ -1192,6 +1201,7 @@ func (rt *activationRuntime) newContext(targets []domain.Entity, trigger *domain
 			"action":    action,
 		})
 		headers := messenger.WithOrigin(messenger.WithTraceID(nil, traceID), "sb-script", key, action)
+		headers[messenger.HeaderOriginScript] = rt.holdOwner
 		_ = rt.msg.PublishWithHeaders(key+".command."+action, paramsJSON, headers)
 		return 0
 	}))

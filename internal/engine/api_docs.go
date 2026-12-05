@@ -62,6 +62,7 @@ func APIReferenceDoc() APIReference {
 					{Name: "options", Type: "table", Description: "Optional.", Fields: []ParamDoc{
 						{Name: "scopes", Type: "string[]", Description: "Saved query names offered as switches, one entity each."},
 						{Name: "stop", Type: "function(ctx)", Description: "Runs when the switch is turned off, with the instance's targets; may use ctx.after (up to 60 s). Not run by ctx.scripts:stop, stopAll or the stop API, which stop at once."},
+						{Name: "hold", Type: "string[] | true", Description: "Aspects of the targets this instance holds while it runs (lights: power, brightness, color, effect; true holds everything). Commands from anyone else that touch a held aspect are refused, and state changes confined to held aspects are stored but not published. Released when the instance ends (after its stop option); the current state is then published once."},
 					}},
 					{Name: "fn", Type: "function(ctx)", Description: "Runs once when the instance starts.", Required: true},
 				},

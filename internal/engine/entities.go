@@ -583,6 +583,7 @@ func (e *Engine) cutFading(hash string) {
 	delete(e.fading, hash)
 	e.mu.Unlock()
 	if ok {
+		e.releaseHold(f.vm)
 		go f.vm.close()
 	}
 }
@@ -602,6 +603,7 @@ func (e *Engine) cutFadingOverlapping(targets map[string]struct{}) {
 	}
 	e.mu.Unlock()
 	for _, vm := range cut {
+		e.releaseHold(vm)
 		go vm.close()
 	}
 }
